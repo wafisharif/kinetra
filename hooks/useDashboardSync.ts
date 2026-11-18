@@ -52,7 +52,17 @@ export type SyncPayload = {
   calibration: unknown;
 };
 
-class ApiError extends Error {}
+class ApiError extends Error {
+  // HTTP status of the failed response, when there was one (undefined for
+  // timeouts / network failures). Lets callers tell "already deleted"
+  // (404) apart from every other failure without parsing message text.
+  status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function apiRequest(
   path: string,
@@ -91,7 +101,7 @@ async function apiRequest(
   }
 
   if (!response.ok) {
-    throw new ApiError(data.error || data.details || 'Something went wrong. Try again.');
+    throw new ApiError(data.error || data.details || 'Something went wrong. Try again.', response.status);
   }
   return data;
 }
@@ -195,6 +205,34 @@ export function useDashboardSync() {
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
+  // Permanently deletes the signed-in dashboard account and everything
+  // synced to it on the server (see DELETE /auth/account in accounts.py),
+  // then signs out locally. Data saved on this phone is not touched -- it
+  // never depended on the account. Required by App Store Review Guideline
+  // 5.1.1(v): an app that offers account creation must offer in-app
+  // deletion too.
+  const deleteAccount = useCallback(async () => {
+    if (!token) return false;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await apiRequest('/auth/account', { method: 'DELETE', token });
+      await signOut();
+      return true;
+    } catch (error: any) {
+      if (error instanceof ApiError && error.status === 404) {
+        // Already gone on the server (e.g. deleted from another device) --
+        // the outcome the user asked for, so just finish signing out.
+        await signOut();
+        return true;
+      }
+      setAuthError(error.message || 'Could not delete your account. Try again.');
+      return false;
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [token, signOut]);
+
   // Pushes the given local data to whichever account is currently signed
   // in. A no-op (resolves false, touches nothing) when signed out, so
   // every call site below can call this unconditionally after saving
@@ -242,6 +280,7 @@ export function useDashboardSync() {
     signIn,
     signUp,
     signOut,
+    deleteAccount,
     syncNow,
     clearAuthError,
   };

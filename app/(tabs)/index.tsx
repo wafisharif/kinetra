@@ -45,7 +45,13 @@ const REMINDER_NOTIFICATION_IDENTIFIER = 'kinetra-daily-reminder';
 // env-var-driven setup; API_BASE_URL below is that same value, imported.
 
 const ANALYSIS_TIMEOUT_MS = 90000;
-const SERVER_HEALTH_TIMEOUT_MS = 8000;
+// The backend runs on Render's free tier, which spins down when idle and
+// can take ~50s to wake (it also has to import mediapipe/opencv before it
+// can answer). An 8s timeout here meant the first check after any quiet
+// period failed with "server not reachable" even though the server was
+// just waking up -- exactly what an App Store reviewer would hit. 60s
+// covers a full cold start.
+const SERVER_HEALTH_TIMEOUT_MS = 60000;
 
 const APP_NAME = 'Kinetra';
 const APP_TAGLINE = 'A simple daily check-in for how you move and how you feel.';
@@ -7717,6 +7723,14 @@ export default function HomeScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestPermission]);
 
+  // Fire-and-forget wake-up ping on launch. The free-tier backend sleeps
+  // when idle; starting its cold start now means it's usually awake by the
+  // time someone finishes recording their first check. Result is ignored --
+  // the real health check still runs right before each upload.
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/health`).catch(() => {});
+  }, []);
+
   // 2-Minute Reset countdown. Ticks resetState.secondsLeft down to 0 while
   // resetRunning, then auto-advances to the next step (or stops at the
   // end). stepIndex and secondsLeft are updated together in one setState
@@ -7962,7 +7976,7 @@ export default function HomeScreen() {
       setAnalysisError(null);
       setAnalysisResult(null);
       setCalibrationMessage(null);
-      setAnalysisStatusMessage('Checking analysis server...');
+      setAnalysisStatusMessage('Connecting to the analysis server (can take up to a minute the first time)...');
 
       const serverReady = await checkAnalysisServer();
 
@@ -8117,7 +8131,7 @@ export default function HomeScreen() {
       setHandIsAnalyzing(true);
       setHandAnalysisError(null);
       setHandAnalysisResult(null);
-      setHandAnalysisStatusMessage('Checking analysis server...');
+      setHandAnalysisStatusMessage('Connecting to the analysis server (can take up to a minute the first time)...');
 
       const serverReady = await checkAnalysisServer();
 
@@ -9118,6 +9132,45 @@ export default function HomeScreen() {
               >
                 <Text style={styles.secondaryButtonText}>Sign Out</Text>
               </Pressable>
+              <Pressable
+                style={[
+                  styles.secondaryButton,
+                  { marginTop: 10, flexDirection: 'row', justifyContent: 'center', alignItems: 'center' },
+                  dashboardSync.authBusy ? styles.disabledButton : null,
+                ]}
+                disabled={dashboardSync.authBusy}
+                accessibilityRole="button"
+                accessibilityLabel="Delete account"
+                accessibilityHint="Permanently deletes your dashboard account and its synced data"
+                onPress={() => {
+                  Alert.alert(
+                    'Delete your account?',
+                    "This permanently deletes your Kinetra dashboard account and everything synced to it (sessions, check-ins, and calibration) from our server. This can't be undone.\n\nRecordings and results saved on this phone stay on this phone.",
+                    [
+                      { text: 'Cancel', style: 'cancel' },
+                      {
+                        text: 'Delete Account',
+                        style: 'destructive',
+                        onPress: () => {
+                          dashboardSync.deleteAccount();
+                        },
+                      },
+                    ]
+                  );
+                }}
+              >
+                {dashboardSync.authBusy ? (
+                  <ActivityIndicator size="small" color="#fca5a5" style={{ marginRight: 8 }} />
+                ) : null}
+                <Text style={[styles.secondaryButtonText, { color: '#fca5a5' }]}>
+                  {dashboardSync.authBusy ? 'Deleting…' : 'Delete Account'}
+                </Text>
+              </Pressable>
+              {dashboardSync.authError ? (
+                <Text style={[styles.dailyTaskDescription, { marginTop: 8, color: '#fecaca' }]}>
+                  {dashboardSync.authError}
+                </Text>
+              ) : null}
             </>
           ) : (
             <>

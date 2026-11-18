@@ -287,3 +287,68 @@ def me():
         return jsonify({"error": "Account no longer exists."}), 401
 
     return jsonify({"user": user}), 200
+
+
+# ---------------------------------------------------------------------------
+# Account deletion.
+#
+# Required by App Store Review Guideline 5.1.1(v): any app that lets people
+# create an account must also let them delete it from inside the app. This
+# permanently removes the user row AND everything synced to it (the
+# sync_data row sync.py keeps for the web dashboard) in one transaction, so
+# there is never a half-deleted state where the account is gone but its
+# synced sessions/check-ins are still sitting on the server.
+#
+# The sync_data table belongs to sync.py, but it lives in the same SQLite
+# file (sync.py imports DB_PATH from here), and importing sync from here
+# would be a circular import -- so this checks for the table by name
+# instead. A deployment that never registered the sync blueprint simply has
+# no such table, and only the user row is deleted.
+#
+# Data that only ever lived on the user's phone (AsyncStorage) is not
+# touched by this -- the server never had it in the first place.
+# ---------------------------------------------------------------------------
+
+def delete_user(user_id):
+    """Permanently deletes a user and their synced dashboard data. Returns
+    True if an account was deleted, False if no such account existed."""
+    conn = _get_conn()
+    try:
+        row = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            return False
+
+        has_sync_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_data'"
+        ).fetchone()
+        if has_sync_table:
+            conn.execute("DELETE FROM sync_data WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+@accounts_bp.route("/auth/account", methods=["DELETE"])
+def delete_account():
+    if _is_auth_rate_limited(_client_key()):
+        return jsonify({
+            "error": "Too many requests",
+            "details": f"Limit is {AUTH_RATE_LIMIT_MAX_REQUESTS} attempts per {AUTH_RATE_LIMIT_WINDOW_SECONDS} seconds. Try again shortly.",
+        }), 429
+
+    token = _bearer_token()
+    if not token:
+        return jsonify({"error": "Not signed in"}), 401
+
+    user_id = verify_token(token)
+    if not user_id:
+        return jsonify({"error": "Session expired or invalid. Please sign in again."}), 401
+
+    if not delete_user(user_id):
+        # Distinct from 401 on purpose: the app treats 404 as "already
+        # gone" and just finishes signing out locally.
+        return jsonify({"error": "Account no longer exists."}), 404
+
+    return jsonify({"deleted": True}), 200
