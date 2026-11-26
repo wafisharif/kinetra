@@ -87,6 +87,7 @@ def init_db():
         conn.commit()
     finally:
         conn.close()
+    ensure_demo_account()
 
 
 def _get_conn():
@@ -182,6 +183,63 @@ def authenticate_user(email, password):
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# App Review demo account.
+#
+# App Review needs a username/password that works every time they try it.
+# The users table lives on Render's free-tier ephemeral disk (see the header
+# comment), so any account created by hand disappears on the next redeploy
+# or spin-down -- which is exactly why the first set of review credentials
+# failed. Instead, the demo account is defined by two environment variables
+# on the host and (re)created from them: at every startup (init_db) and on
+# any login attempt with that email. The password lives only in the host's
+# environment, never in this repo.
+#
+# Unset either variable and this is a complete no-op.
+# ---------------------------------------------------------------------------
+DEMO_ACCOUNT_EMAIL = os.environ.get("DEMO_ACCOUNT_EMAIL", "").strip()
+DEMO_ACCOUNT_PASSWORD = os.environ.get("DEMO_ACCOUNT_PASSWORD", "")
+DEMO_ACCOUNT_NAME = os.environ.get("DEMO_ACCOUNT_NAME", "").strip() or "App Review"
+
+
+def ensure_demo_account():
+    """Create the configured demo account if it's missing, or reset its
+    password to the configured one if it drifted. Returns True if a demo
+    account is configured and now exists. Never raises -- a bad demo config
+    must not take the whole server down."""
+    if not DEMO_ACCOUNT_EMAIL or not DEMO_ACCOUNT_PASSWORD:
+        return False
+    try:
+        name = _validate_name(DEMO_ACCOUNT_NAME)
+        email = _validate_email(DEMO_ACCOUNT_EMAIL)
+        password = _validate_password(DEMO_ACCOUNT_PASSWORD)
+    except AccountError as e:
+        print(f"WARNING: demo account not created -- {e.message}")
+        return False
+
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, password_hash FROM users WHERE email_lower = ?", (email.lower(),)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO users (id, name, email, email_lower, password_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex, name, email, email.lower(), generate_password_hash(password), time.time()),
+            )
+            conn.commit()
+        elif not check_password_hash(row["password_hash"], password):
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (generate_password_hash(password), row["id"]),
+            )
+            conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
 def get_user_by_id(user_id):
     conn = _get_conn()
     try:
@@ -263,6 +321,11 @@ def login():
         }), 429
 
     payload = request.get_json(silent=True) or {}
+    # The demo account can vanish mid-review (ephemeral disk, or the
+    # reviewer testing Delete Account on it) -- put it back before checking
+    # the password. Only ever touches the one configured demo email.
+    if DEMO_ACCOUNT_EMAIL and (payload.get("email") or "").strip().lower() == DEMO_ACCOUNT_EMAIL.lower():
+        ensure_demo_account()
     try:
         user = authenticate_user(payload.get("email"), payload.get("password"))
     except AccountError as e:
