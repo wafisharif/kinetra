@@ -223,8 +223,10 @@ def ensure_demo_account():
             "SELECT id, password_hash FROM users WHERE email_lower = ?", (email.lower(),)
         ).fetchone()
         if row is None:
+            # OR IGNORE: if a concurrent request inserted it a moment ago,
+            # that's the outcome we wanted anyway.
             conn.execute(
-                "INSERT INTO users (id, name, email, email_lower, password_hash, created_at) "
+                "INSERT OR IGNORE INTO users (id, name, email, email_lower, password_hash, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (uuid.uuid4().hex, name, email, email.lower(), generate_password_hash(password), time.time()),
             )
@@ -236,6 +238,9 @@ def ensure_demo_account():
             )
             conn.commit()
         return True
+    except sqlite3.Error as e:
+        print(f"WARNING: could not ensure demo account -- {e}")
+        return False
     finally:
         conn.close()
 
