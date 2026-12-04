@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -98,8 +99,10 @@ function getDailyTip(): { title: string; text: string } {
   const dayIndex = Math.floor(Date.now() / (1000 * 60 * 60 * 24));
   return GENERAL_WELLNESS_TIPS[dayIndex % GENERAL_WELLNESS_TIPS.length];
 }
+const AI_COACH_CONSENT_KEY = 'ai_coach_consent_v1';
+
 const APP_SAFETY_NOTE =
-  'Kinetra is for movement awareness only. It does not diagnose, treat, predict injury, estimate fall risk, or replace medical advice.';
+  'Kinetra is for movement awareness only. It does not diagnose, treat, predict injury, estimate fall risk, or replace medical advice. Check with a doctor before making any medical decisions.';
 
 // Single source of truth for the version shown in Settings and the What's
 // New screen. Keep in sync with app.json's "version" field when it changes
@@ -761,7 +764,7 @@ function getGaitSpeedBand(speedMps: number): GaitSpeedBand {
 
 function getGaitSpeedBandLabel(band: GaitSpeedBand): string {
   if (band === 'typical') return 'Typical range';
-  if (band === 'borderline') return 'Borderline';
+  if (band === 'borderline') return '0.8–1.0 m/s';
   return 'Below 0.8 m/s';
 }
 
@@ -4191,7 +4194,7 @@ Movement Areas:
 ${trendLines.join('\n')}
 
 Important:
-${APP_SAFETY_NOTE} It does not diagnose, treat, predict injury, estimate fall risk, or replace medical advice.`;
+${APP_SAFETY_NOTE}`;
 }
 
 function getCoreDailyTasks() {
@@ -6441,9 +6444,7 @@ function getFriendlyAnalysisError(errorMessage: string, mode: 'rep' | 'rehab' | 
     lower.includes('timeout') ||
     lower.includes('network request timed out')
   ) {
-    return mode === 'daily'
-      ? 'Analysis took too long. Re-record a shorter, clearer video and make sure your backend server is running.'
-      : 'Analysis took too long. Try a shorter recording and make sure your backend server is running.';
+    return 'Analysis took too long. Try a shorter recording and check your internet connection.';
   }
 
   if (
@@ -6451,7 +6452,7 @@ function getFriendlyAnalysisError(errorMessage: string, mode: 'rep' | 'rehab' | 
     lower.includes('failed to fetch') ||
     lower.includes('network')
   ) {
-    return `Could not connect to the analysis server at ${API_BASE_URL}. If you are testing locally, make sure your phone and computer are on the same Wi-Fi and Flask is running. If you are rolling out, use a deployed backend URL.`;
+    return 'Could not reach the Kinetra analysis server. Check your internet connection and try again. If the server was idle, it can take up to a minute to wake up.';
   }
 
   if (
@@ -6460,7 +6461,7 @@ function getFriendlyAnalysisError(errorMessage: string, mode: 'rep' | 'rehab' | 
     lower.includes('aborted') ||
     lower.includes('timed out')
   ) {
-    return 'Analysis took too long. Try a shorter video first. If this keeps happening, the backend may need deployment, more compute, or a smaller upload size.';
+    return 'Analysis took too long. Try a shorter recording.';
   }
 
   if (
@@ -6468,7 +6469,11 @@ function getFriendlyAnalysisError(errorMessage: string, mode: 'rep' | 'rehab' | 
     lower.includes('unexpected end') ||
     lower.includes('raw_output')
   ) {
-    return 'The backend returned an incomplete result. Restart the Flask server and try again with a shorter video.';
+    return 'The analysis server returned an incomplete result. Please try again with a shorter recording.';
+  }
+
+  if (lower.includes('recording quality')) {
+    return 'This recording wasn\u2019t clear enough to analyze. Keep the needed body parts in frame, use good lighting, and try again.';
   }
 
   return mode === 'daily'
@@ -6685,6 +6690,15 @@ export default function HomeScreen() {
   const [llmCoachLoading, setLlmCoachLoading] = useState(false);
   const [llmCoachError, setLlmCoachError] = useState<string | null>(null);
   const [llmCoachUnavailableReason, setLlmCoachUnavailableReason] = useState<string | null>(null);
+  // App Review Guideline 5.1.2(i): personal data may only go to a
+  // third-party AI service after the user explicitly allows it. Asked once,
+  // remembered, and revocable from the AI Coach screen.
+  const [aiCoachConsent, setAiCoachConsent] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem(AI_COACH_CONSENT_KEY)
+      .then((value) => setAiCoachConsent(value === 'granted'))
+      .catch(() => {});
+  }, []);
   // Local, on-device daily reminder (no server, no push service -- just the
   // OS's own notification scheduler). `reminderHour` is in 24-hour local
   // time. Persisted so the schedule survives an app restart; re-scheduled
@@ -7575,7 +7589,47 @@ export default function HomeScreen() {
     }
   };
 
-  const requestLlmCoachNote = async () => {
+  const revokeAiCoachConsent = async () => {
+    setAiCoachConsent(false);
+    setLlmCoachNote(null);
+    try {
+      await AsyncStorage.removeItem(AI_COACH_CONSENT_KEY);
+    } catch (error) {
+      console.log('Failed to clear AI Coach consent:', error);
+    }
+  };
+
+  const requestLlmCoachNote = () => {
+    if (!savedSessions[0]) {
+      setLlmCoachError('Record and save at least one check first, then ask again.');
+      return;
+    }
+    if (aiCoachConsent) {
+      sendLlmCoachRequest();
+      return;
+    }
+    Alert.alert(
+      'Share your scores with an AI service?',
+      "To write this note, Kinetra sends your latest result for this task (task name, score, grade, which side, and your last few scores) through Kinetra's server to a third-party AI service. Video, pose data, your name, and your email are never sent.\n\nYou can stop sharing anytime from this screen.",
+      [
+        { text: "Don't Allow", style: 'cancel' },
+        {
+          text: 'Allow',
+          onPress: async () => {
+            setAiCoachConsent(true);
+            try {
+              await AsyncStorage.setItem(AI_COACH_CONSENT_KEY, 'granted');
+            } catch (error) {
+              console.log('Failed to save AI Coach consent:', error);
+            }
+            sendLlmCoachRequest();
+          },
+        },
+      ]
+    );
+  };
+
+  const sendLlmCoachRequest = async () => {
     const latest = savedSessions[0] || null;
 
     if (!latest) {
@@ -7631,7 +7685,7 @@ export default function HomeScreen() {
 
       if (response.status === 503) {
         setLlmCoachUnavailableReason(
-          "The app's owner hasn't turned AI Coach on for this server yet -- it needs an API key configured on the backend. Everything else in the app still works normally."
+          "AI notes aren't available right now. Everything else in the app works normally."
         );
         return;
       }
@@ -7833,6 +7887,9 @@ export default function HomeScreen() {
           quality: 0.7,
           base64: true,
           skipProcessing: true,
+          // These stills only feed the on-device framing check and are never
+          // saved -- without this, iOS plays a shutter click every second.
+          shutterSound: false,
         });
         if (cancelled || !snapshot?.base64) return;
         const dataUri = `data:image/jpeg;base64,${snapshot.base64}`;
@@ -7984,7 +8041,7 @@ export default function HomeScreen() {
 
       if (!serverReady) {
         setAnalysisError(
-          `Cannot analyze yet because the backend is not reachable at ${API_BASE_URL}. Check Server Diagnostics before trying again.`
+          "Can't reach the Kinetra analysis server right now. Check your internet connection and try again in a minute."
         );
         setAnalysisStatusMessage('');
         return null;
@@ -8139,7 +8196,7 @@ export default function HomeScreen() {
 
       if (!serverReady) {
         setHandAnalysisError(
-          `Cannot analyze yet because the backend is not reachable at ${API_BASE_URL}. Check Server Diagnostics before trying again.`
+          "Can't reach the Kinetra analysis server right now. Check your internet connection and try again in a minute."
         );
         setHandAnalysisStatusMessage('');
         setHandPhase('result');
@@ -8910,11 +8967,20 @@ export default function HomeScreen() {
         <View style={styles.cameraSetupCard}>
           <Text style={styles.sectionTitle}>Your Data</Text>
           <Text style={styles.metricValueLarge}>
-            Recorded video is uploaded to the analysis server only for the duration of one
-            analysis request and is deleted from the server immediately afterward. Session
-            results (scores, not video) are saved only on your own device. Kinetra does not
-            currently share, sell, or publish your movement data anywhere.
+            Recorded video is uploaded to Kinetra&apos;s analysis server only for the duration
+            of one analysis request and is deleted from the server immediately afterward.
+            Results are saved on your device. They only leave it if you choose to: Web
+            Dashboard Sync (once you sign in) sends a copy to Kinetra&apos;s server, and Ask AI
+            sends a few of your scores, through Kinetra&apos;s server, to a third-party AI
+            service. Kinetra never sells your data or uses it for advertising.
           </Text>
+          <Pressable
+            style={[styles.secondaryButton, { marginTop: 12 }]}
+            onPress={() => Linking.openURL('https://kinetraapp.com/privacy/')}
+            accessibilityRole="link"
+          >
+            <Text style={styles.secondaryButtonText}>Read the Full Privacy Policy</Text>
+          </Pressable>
         </View>
 
         <Pressable
@@ -9318,13 +9384,27 @@ export default function HomeScreen() {
           >
             <Text style={styles.secondaryButtonText}>Open Transparency Page</Text>
           </Pressable>
+          <Pressable
+            style={[styles.secondaryButton, { marginTop: 10 }]}
+            onPress={() => Linking.openURL('https://kinetraapp.com/privacy/')}
+            accessibilityRole="link"
+          >
+            <Text style={styles.secondaryButtonText}>Privacy Policy</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.secondaryButton, { marginTop: 10 }]}
+            onPress={() => Linking.openURL('https://kinetraapp.com/support/')}
+            accessibilityRole="link"
+          >
+            <Text style={styles.secondaryButtonText}>Contact Support</Text>
+          </Pressable>
         </View>
 
         <View style={styles.cameraSetupCard}>
           <Text style={styles.sectionTitle}>About</Text>
           <Text style={styles.dailyTaskDescription}>
-            {APP_NAME}{__DEV__ ? ` ${APP_BETA_LABEL}` : ''} -- version {APP_VERSION}{'\n'}
-            Analysis server: {API_BASE_URL}
+            {APP_NAME}{__DEV__ ? ` ${APP_BETA_LABEL}` : ''} -- version {APP_VERSION}
+            {__DEV__ ? `\nAnalysis server: ${API_BASE_URL}` : ''}
           </Text>
           <Pressable
             style={[styles.secondaryButton, { marginTop: 10 }]}
@@ -9447,10 +9527,9 @@ export default function HomeScreen() {
               <View style={styles.cameraMistakeCard}>
                 <Text style={styles.sectionTitle}>Needs a Closer Look</Text>
                 <Text style={styles.cameraMistakeText}>
-                  A flagged athlete&apos;s most recent result graded poorly or asked for a
-                  recheck. That does not mean an injury -- it means a real person (coach,
-                  athletic trainer, or clinician) should take a look before this athlete
-                  continues normal activity.
+                  A flagged athlete&apos;s most recent result scored low or asked for a
+                  recheck. That does not mean an injury or any medical problem -- it is just a
+                  result worth a second look, by you or a qualified professional.
                 </Text>
               </View>
             ) : null}
@@ -11040,7 +11119,7 @@ export default function HomeScreen() {
             <View style={styles.testResultCard}>
               <Text style={styles.testResultLabel}>What this checks</Text>
               <Text style={[styles.homeTileText, { marginTop: 6 }]}>
-                Tap speed, rhythm, and whether you slow down over the {FINGER_TAPPING_DURATION_SECONDS} seconds -- modeled on the timed finger-tapping test used in motor-speed research (the CAPSIT-PD protocol). Descriptive only, not a diagnosis.
+                Tap speed, rhythm, and whether you slow down over the {FINGER_TAPPING_DURATION_SECONDS} seconds -- modeled on timed finger-tapping tests used in motor-speed research. Descriptive only, not a diagnosis.
               </Text>
             </View>
             <Pressable
@@ -11242,7 +11321,7 @@ export default function HomeScreen() {
             <View style={styles.testResultCard}>
               <Text style={styles.testResultLabel}>How to time it</Text>
               <Text style={[styles.homeTileText, { marginTop: 6 }]}>
-                Tap Start the instant you take your first step, walk at your normal, comfortable pace, then tap Stop the instant your foot crosses the finish line. This is the standard clinical 4-Meter Walk Test -- the same math a stopwatch and a tape measure would give you.
+                Tap Start the instant you take your first step, walk at your normal, comfortable pace, then tap Stop the instant your foot crosses the finish line. This follows the common 4-meter walk test format -- the same math a stopwatch and a tape measure would give you.
               </Text>
             </View>
             <Pressable
@@ -11316,10 +11395,8 @@ export default function HomeScreen() {
             </View>
             <Text style={[styles.homeTileText, { textAlign: 'center', marginBottom: 16 }]}>
               {resultBand === 'typical'
-                ? 'Within the range most studies report as typical for healthy adults.'
-                : resultBand === 'borderline'
-                ? 'Some studies link speeds in this range to a mild increase in fall risk -- a research association, not a diagnosis.'
-                : 'Several studies use 0.8 m/s as a cut-point linked to higher fall risk and other health outcomes -- a research association, not a diagnosis. Worth mentioning to a clinician if it surprises you.'}
+                ? 'Within the range many studies report as typical for healthy adults.'
+                : 'Below the range many studies report as typical for healthy adults. Walking speed varies with age, height, footwear, and how you feel that day -- this is not a diagnosis. If anything about your walking concerns you, check with a doctor.'}
             </Text>
 
             {walkComparisonPercent !== null ? (
@@ -11592,8 +11669,8 @@ export default function HomeScreen() {
 
             <Text style={[styles.homeTileText, { textAlign: 'center', marginBottom: 16 }]}>
               {dualTaskFinalResult.dualTaskCostPercent > 0
-                ? `Your walk slowed by ${dualTaskFinalResult.dualTaskCostPercent.toFixed(0)}% while counting. Research links a bigger gap here to higher fall and cognitive-decline risk -- this is a research association, not a diagnosis.`
-                : 'Your walk was no slower while counting -- a smaller gap (or none) is generally the more reassuring result in the research this is based on.'}
+                ? `Your walk slowed by ${dualTaskFinalResult.dualTaskCostPercent.toFixed(0)}% while counting. Researchers use this gap to see how much a thinking task affects walking -- it is not a diagnosis.`
+                : 'Your walk was no slower while counting.'}
             </Text>
 
             <Pressable
@@ -12565,9 +12642,10 @@ export default function HomeScreen() {
           <Text style={styles.sectionTitle}>Ask AI for a Personal Note</Text>
           <Text style={styles.dailyTaskDescription}>
             Everything above is generated by this app&apos;s own rules, entirely on your
-            phone. This is different: it sends only your latest score, grade, and recent
-            trend for that task (never video, never raw pose data) to an AI model to
-            write one short, personal note about it.
+            phone. This is different: with your permission, it sends only your latest score,
+            grade, and recent trend for that task (never video, raw pose data, your name, or
+            your email) through Kinetra&apos;s server to a third-party AI service, which writes
+            one short, personal note about it.
           </Text>
 
           <Pressable
@@ -12590,6 +12668,18 @@ export default function HomeScreen() {
             )}
           </Pressable>
 
+          {aiCoachConsent ? (
+            <Pressable
+              onPress={revokeAiCoachConsent}
+              accessibilityRole="button"
+              style={{ marginTop: 10, alignSelf: 'center' }}
+            >
+              <Text style={[styles.dailyTaskDescription, { textDecorationLine: 'underline' }]}>
+                Stop sharing scores with the AI service
+              </Text>
+            </Pressable>
+          ) : null}
+
           {llmCoachNote ? (
             <View style={[styles.cameraSetupHeroCard, { marginTop: 12 }]}>
               <Text style={styles.metricLabelSmall}>AI Note</Text>
@@ -12599,7 +12689,7 @@ export default function HomeScreen() {
 
           {llmCoachUnavailableReason ? (
             <View style={[styles.cameraSetupCard, { marginTop: 12 }]}>
-              <Text style={styles.sectionTitle}>Not Turned On Yet</Text>
+              <Text style={styles.sectionTitle}>Not Available Right Now</Text>
               <Text style={styles.cameraMistakeText}>{llmCoachUnavailableReason}</Text>
             </View>
           ) : null}
@@ -15277,7 +15367,7 @@ export default function HomeScreen() {
               accessibilityHint="Opens a timed 4-meter walk to measure gait speed."
             >
               <Text style={styles.homeTileTitle}>4-Meter Walk</Text>
-              <Text style={styles.homeTileText}>Gait speed from a timed 4-meter walk -- a clinical vital sign.</Text>
+              <Text style={styles.homeTileText}>Your walking speed over a timed 4-meter walk.</Text>
             </Pressable>
 
             <Pressable
@@ -17691,7 +17781,7 @@ export default function HomeScreen() {
                 know whether the brain is alive. */}
             {onDevicePose.error ? (
               <Text style={styles.recordingChecklistText}>
-                On-device pose: unavailable ({onDevicePose.error})
+                Live framing guide unavailable -- you can still record.
               </Text>
             ) : onDevicePose.ready ? (
               <Text style={styles.recordingChecklistText}>
